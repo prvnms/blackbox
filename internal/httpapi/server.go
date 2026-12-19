@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -43,8 +44,31 @@ func New(db *sql.DB) http.Handler {
 	m.HandleFunc("DELETE /api/v1/collections/{id}", s.collection)
 	m.HandleFunc("GET /api/v1/tags", s.tags)
 	m.HandleFunc("GET /api/v1/search", s.search)
+
+	// Methodless patterns are less specific than the method-specific routes.
+	// ServeMux therefore dispatches supported methods normally and sends only
+	// unsupported methods through these JSON 405 handlers.
+	registerMethodNotAllowed(m, "/healthz", http.MethodGet, http.MethodHead)
+	registerMethodNotAllowed(m, "/api/v1/items", http.MethodGet, http.MethodHead, http.MethodPost)
+	registerMethodNotAllowed(m, "/api/v1/items/{id}", http.MethodDelete, http.MethodGet, http.MethodHead, http.MethodPatch)
+	registerMethodNotAllowed(m, "/api/v1/items/{id}/favorite", http.MethodDelete, http.MethodPut)
+	registerMethodNotAllowed(m, "/api/v1/notes", http.MethodGet, http.MethodHead, http.MethodPost)
+	registerMethodNotAllowed(m, "/api/v1/notes/{id}", http.MethodDelete, http.MethodGet, http.MethodHead, http.MethodPatch)
+	registerMethodNotAllowed(m, "/api/v1/collections", http.MethodGet, http.MethodHead, http.MethodPost)
+	registerMethodNotAllowed(m, "/api/v1/collections/{id}", http.MethodDelete, http.MethodGet, http.MethodHead, http.MethodPatch)
+	registerMethodNotAllowed(m, "/api/v1/tags", http.MethodGet, http.MethodHead)
+	registerMethodNotAllowed(m, "/api/v1/search", http.MethodGet, http.MethodHead)
 	return recoverer(m)
 }
+
+func registerMethodNotAllowed(mux *http.ServeMux, pattern string, methods ...string) {
+	allow := strings.Join(methods, ", ")
+	mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Allow", allow)
+		methodNotAllowed(w)
+	})
+}
+
 func recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -74,6 +98,34 @@ type itemInput struct {
 	Favorite      bool     `json:"favorite"`
 	Tags          []string `json:"tags"`
 	CollectionIDs []int64  `json:"collection_ids"`
+}
+
+const maxJSONBodyBytes = 2 << 20
+
+type patchValue[T any] struct {
+	set   bool
+	null  bool
+	value T
+}
+
+func (field *patchValue[T]) UnmarshalJSON(data []byte) error {
+	field.set = true
+	data = bytes.TrimSpace(data)
+	if bytes.Equal(data, []byte("null")) {
+		field.null = true
+		return nil
+	}
+	return json.Unmarshal(data, &field.value)
+}
+
+type itemPatchInput struct {
+	URL           patchValue[string]   `json:"url"`
+	Title         patchValue[string]   `json:"title"`
+	Description   patchValue[string]   `json:"description"`
+	SiteName      patchValue[string]   `json:"site_name"`
+	Favorite      patchValue[bool]     `json:"favorite"`
+	Tags          patchValue[[]string] `json:"tags"`
+	CollectionIDs patchValue[[]int64]  `json:"collection_ids"`
 }
 
 func (s *Server) items(w http.ResponseWriter, r *http.Request) {
@@ -151,31 +203,38 @@ func (s *Server) item(w http.ResponseWriter, r *http.Request) {
 			notFoundOrInternal(w, e)
 			return
 		}
-		var in itemInput
+		var in itemPatchInput
 		if !decode(w, r, &in) {
 			return
 		}
-		if in.URL != "" {
-			old.URL = in.URL
+		if in.URL.null || in.Title.null || in.Description.null || in.SiteName.null || in.Favorite.null || in.Tags.null || in.CollectionIDs.null {
+			writeError(w, http.StatusBadRequest, "validation_error", "PATCH fields cannot be null; omit a field to preserve it")
+			return
 		}
-		if in.Title != "" {
-			old.Title = in.Title
+
+		if in.URL.set {
+			old.URL = in.URL.value
 		}
-		if in.Description != "" {
-			old.Description = in.Description
+		if in.Title.set {
+			old.Title = in.Title.value
 		}
-		if in.SiteName != "" {
-			old.SiteName = in.SiteName
+		if in.Description.set {
+			old.Description = in.Description.value
 		}
-		old.Favorite = in.Favorite
-		// Omitted association arrays preserve the current associations.
-		tags := in.Tags
-		if tags == nil {
-			tags = old.Tags
+		if in.SiteName.set {
+			old.SiteName = in.SiteName.value
 		}
-		collections := in.CollectionIDs
-		if collections == nil {
-			collections = old.Collections
+		if in.Favorite.set {
+			old.Favorite = in.Favorite.value
+		}
+
+		tags := old.Tags
+		if in.Tags.set {
+			tags = in.Tags.value
+		}
+		collections := old.Collections
+		if in.CollectionIDs.set {
+			collections = in.CollectionIDs.value
 		}
 		x, e := s.repo.SaveItem(r.Context(), old, tags, collections)
 		if e != nil {
@@ -185,6 +244,10 @@ func (s *Server) item(w http.ResponseWriter, r *http.Request) {
 			}
 			if strings.Contains(strings.ToLower(e.Error()), "foreign key") {
 				writeError(w, 400, "invalid_reference", "one or more collection IDs do not exist")
+				return
+			}
+			if strings.Contains(e.Error(), "url must") {
+				writeError(w, 400, "validation_error", e.Error())
 				return
 			}
 			internal(w, e)
@@ -215,6 +278,20 @@ type noteInput struct {
 	ItemIDs []int64 `json:"item_ids"`
 }
 
+type notePatchInput struct {
+	Title   *string `json:"title"`
+	Body    *string `json:"body"`
+	ItemIDs []int64 `json:"item_ids"`
+}
+
+func hasNoteContent(title, body string) bool {
+	return strings.TrimSpace(title) != "" || strings.TrimSpace(body) != ""
+}
+
+func writeNoteContentValidationError(w http.ResponseWriter) {
+	writeError(w, http.StatusBadRequest, "validation_error", "note must have a non-empty title or body")
+}
+
 func (s *Server) notes(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		l, o := page(r)
@@ -232,6 +309,10 @@ func (s *Server) notes(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(in.Body) > 1<<20 {
 		writeError(w, 413, "body_too_large", "note body exceeds 1 MiB")
+		return
+	}
+	if !hasNoteContent(in.Title, in.Body) {
+		writeNoteContentValidationError(w)
 		return
 	}
 	x, e := s.repo.SaveNote(r.Context(), models.Note{Title: in.Title, Body: in.Body, ItemIDs: in.ItemIDs})
@@ -271,15 +352,19 @@ func (s *Server) note(w http.ResponseWriter, r *http.Request) {
 			notFoundOrInternal(w, e)
 			return
 		}
-		var in noteInput
+		var in notePatchInput
 		if !decode(w, r, &in) {
 			return
 		}
-		if in.Title != "" {
-			old.Title = in.Title
+		if in.Title != nil {
+			old.Title = *in.Title
 		}
-		if in.Body != "" {
-			old.Body = in.Body
+		if in.Body != nil {
+			old.Body = *in.Body
+		}
+		if !hasNoteContent(old.Title, old.Body) {
+			writeNoteContentValidationError(w)
+			return
 		}
 		if in.ItemIDs != nil {
 			old.ItemIDs = in.ItemIDs
@@ -398,25 +483,44 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	l, _ := page(r)
 	xs, e := s.repo.Search(r.Context(), q, l)
 	if e != nil {
-		writeError(w, 400, "invalid_query", "search query is invalid")
+		if errors.Is(e, repository.ErrInvalidSearchQuery) {
+			writeError(w, http.StatusBadRequest, "invalid_query", "search query is invalid")
+			return
+		}
+		internal(w, e)
 		return
 	}
 	writeJSON(w, 200, xs)
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	defer r.Body.Close()
+
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
-	if e := d.Decode(v); e != nil {
-		writeError(w, 400, "invalid_json", e.Error())
-		return false
+	if err := d.Decode(v); err != nil {
+		return writeJSONDecodeError(w, err)
 	}
-	if e := d.Decode(&struct{}{}); e != io.EOF {
+	if err := d.Decode(&struct{}{}); err != io.EOF {
+		if err != nil {
+			return writeJSONDecodeError(w, err)
+		}
 		writeError(w, 400, "invalid_json", "request must contain one JSON value")
 		return false
 	}
 	return true
 }
+
+func writeJSONDecodeError(w http.ResponseWriter, err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds 2 MiB")
+		return false
+	}
+	writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+	return false
+}
+
 func page(r *http.Request) (int, int) {
 	l := 50
 	o := 0

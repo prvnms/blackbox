@@ -49,6 +49,17 @@ All application endpoints use `/api/v1` and JSON. List endpoints accept `limit` 
 
 Create a bookmark with `url`, and optionally `title`, `description`, `site_name`, `favorite`, `tags` (string array), and `collection_ids` (integer array). When title is omitted, the server attempts to fetch page metadata. A metadata fetch failure does not prevent saving. Duplicate normalized URLs return `409 Conflict`.
 
+### Updating bookmarks
+
+`PATCH /api/v1/items/{id}` updates only fields present in the JSON body. Omitted fields keep their current values. Explicit `null` is rejected with `400 validation_error`; use an empty string or empty array to clear a value instead.
+
+| Field | Explicit value | Empty value |
+|---|---|---|
+| `url` | Replaces the URL if it is a valid HTTP(S) URL | `""` is invalid |
+| `title`, `description`, `site_name` | Replaces the current text | `""` clears the text |
+| `favorite` | Sets the boolean, including `false` | Not applicable |
+| `tags`, `collection_ids` | Replaces the associations | `[]` clears the associations |
+
 Create a note with `title`, `body` (Markdown), and optional `item_ids` to associate bookmarks. Item and note associations are many-to-many.
 
 The metadata fetcher accepts HTTP and HTTPS URLs, blocks non-public destination addresses, follows at most three redirects, has an eight-second timeout, and reads at most 1 MiB of response content.

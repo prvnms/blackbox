@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"blackbox/internal/models"
+	"modernc.org/sqlite"
 )
 
 var ErrNotFound = errors.New("not found")
+var ErrInvalidSearchQuery = errors.New("invalid search query")
 
 type Repository struct{ DB *sql.DB }
 
@@ -242,22 +244,35 @@ func (r *Repository) GetNote(ctx context.Context, id int64) (models.Note, error)
 	return x, rows.Err()
 }
 func (r *Repository) ListNotes(ctx context.Context, limit, offset int) ([]models.Note, error) {
-	rows, e := r.DB.QueryContext(ctx, `SELECT id FROM notes ORDER BY updated_at DESC LIMIT ? OFFSET ?`, limit, offset)
+	rows, e := r.DB.QueryContext(ctx, `
+		SELECT page.id, page.title, page.body, page.created_at, page.updated_at, item_notes.item_id
+		FROM (
+			SELECT id, title, body, created_at, updated_at
+			FROM notes
+			ORDER BY updated_at DESC, id DESC
+			LIMIT ? OFFSET ?
+		) AS page
+		LEFT JOIN item_notes ON item_notes.note_id = page.id
+		ORDER BY page.updated_at DESC, page.id DESC, item_notes.item_id`, limit, offset)
 	if e != nil {
 		return nil, e
 	}
 	defer rows.Close()
-	out := []models.Note{}
+	out := make([]models.Note, 0)
 	for rows.Next() {
-		var id int64
-		if e = rows.Scan(&id); e != nil {
+		var note models.Note
+		var itemID sql.NullInt64
+		if e = rows.Scan(&note.ID, &note.Title, &note.Body, &note.CreatedAt, &note.UpdatedAt, &itemID); e != nil {
 			return nil, e
 		}
-		x, e := r.GetNote(ctx, id)
-		if e != nil {
-			return nil, e
+		if len(out) == 0 || out[len(out)-1].ID != note.ID {
+			note.ItemIDs = make([]int64, 0)
+			out = append(out, note)
 		}
-		out = append(out, x)
+		if itemID.Valid {
+			last := len(out) - 1
+			out[last].ItemIDs = append(out[last].ItemIDs, itemID.Int64)
+		}
 	}
 	return out, rows.Err()
 }
@@ -276,7 +291,7 @@ func (r *Repository) DeleteNote(ctx context.Context, id int64) error {
 func (r *Repository) Search(ctx context.Context, q string, limit int) ([]models.SearchResult, error) {
 	rows, e := r.DB.QueryContext(ctx, `SELECT kind,CAST(record_id AS INTEGER),title,snippet(search_index,3,'','…','…',12) FROM search_index WHERE search_index MATCH ? ORDER BY rank LIMIT ?`, q, limit)
 	if e != nil {
-		return nil, e
+		return nil, classifySearchError(q, e)
 	}
 	defer rows.Close()
 	out := []models.SearchResult{}
@@ -287,7 +302,45 @@ func (r *Repository) Search(ctx context.Context, q string, limit int) ([]models.
 		}
 		out = append(out, x)
 	}
-	return out, rows.Err()
+	if e = rows.Err(); e != nil {
+		return nil, classifySearchError(q, e)
+	}
+	return out, nil
+}
+
+func classifySearchError(query string, err error) error {
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) || sqliteErr.Code()&0xff != 1 { // SQLITE_ERROR
+		return err
+	}
+
+	message := strings.ToLower(sqliteErr.Error())
+	if strings.Contains(message, "fts5: syntax error") ||
+		strings.Contains(message, "unterminated string") ||
+		strings.Contains(message, "expected integer, got") ||
+		strings.Contains(message, "queries are not supported") ||
+		strings.Contains(message, "unknown special query:") ||
+		(strings.Contains(message, "no such column:") && hasUnknownFTSColumn(query)) {
+		return ErrInvalidSearchQuery
+	}
+	return err
+}
+
+func hasUnknownFTSColumn(query string) bool {
+	knownColumns := map[string]struct{}{
+		"kind": {}, "record_id": {}, "title": {}, "content": {},
+	}
+	for _, token := range strings.Fields(query) {
+		field, _, hasFilter := strings.Cut(token, ":")
+		if !hasFilter {
+			continue
+		}
+		field = strings.Trim(field, `{"'} `)
+		if _, known := knownColumns[strings.ToLower(field)]; !known {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Repository) ListCollections(ctx context.Context) ([]models.Collection, error) {
