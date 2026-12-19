@@ -1,6 +1,6 @@
-# BLACKBOX backend
+# blackbox
 
-BLACKBOX is a self-hosted knowledge manager. This repository currently contains the Go REST backend.
+blackbox is a self-hosted knowledge manager. This repository currently contains the Go REST backend.
 
 ## Run with Docker
 
