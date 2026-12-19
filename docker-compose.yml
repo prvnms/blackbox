@@ -1,0 +1,14 @@
+services:
+  blackbox:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      BLACKBOX_ADDR: ":8080"
+      BLACKBOX_DB_PATH: /data/blackbox.db
+    volumes:
+      - blackbox-data:/data
+    restart: unless-stopped
+
+volumes:
+  blackbox-data:
